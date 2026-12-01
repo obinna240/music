@@ -21,6 +21,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import org.apache.avro.Schema;
 import org.apache.avro.generic.GenericData;
 import org.apache.avro.generic.GenericDatumWriter;
@@ -29,21 +30,7 @@ import org.apache.avro.io.DatumWriter;
 import org.apache.avro.io.Encoder;
 import org.apache.avro.io.EncoderFactory;
 
-/** Generates Avro-compatible music reviews for every genre in the schema. */
-
-/**
- * to publish use the arguments in order
- *
- * compute-1-367804 — Google Cloud project ID
- * reviews — Pub/Sub topic ID
- * 100 — total reviews to publish
- * 42 — random seed, so the generated data is repeatable
- * 8 — number of genres to use, starting from the schema’s genre order
- * 300 — number of songs to choose across those genres for reviews
- *
- * run it as
- * mvn exec:java -Dexec.mainClass=com.osztech.music.MusicReviewGenerator -Dexec.args="compute-1-367804 reviews 100 42 8 300"
- */
+/** Generates schema-compatible music reviews and publishes them to Pub/Sub. */
 public final class MusicReviewGenerator {
 	private static final Schema REVIEW_SCHEMA = loadSchema();
 	private static final String[] GENRES = {
@@ -103,6 +90,12 @@ public final class MusicReviewGenerator {
 			"The rhythm and production make this one special.",
 			"An enjoyable song with a lasting impression."
 	};
+	private static final String[] USERNAME_ADJECTIVES = {
+			"jazzy", "mellow", "golden", "rhythmic", "dreamy", "bright", "velvet", "cosmic"
+	};
+	private static final String[] USERNAME_NOUNS = {
+			"listener", "melody", "record", "groove", "chorus", "headphone", "vinyl", "stereo"
+	};
 
 	private MusicReviewGenerator() {
 	}
@@ -127,7 +120,7 @@ public final class MusicReviewGenerator {
 		long now = Instant.now().toEpochMilli();
 
 		for (int i = 0; i < count; i++) {
-			reviews.add(createReview(i, seed, random, now, selection));
+			reviews.add(createReview(i, seed, random, now, selection, false));
 		}
 
 		return reviews;
@@ -138,25 +131,21 @@ public final class MusicReviewGenerator {
 		return Arrays.stream(SONGS_BY_GENRE).mapToInt(songs -> songs.length).sum();
 	}
 
-	/**
-	 * Publishes a bounded continuous stream as:
-	 * <project-id> <topic-id> <review-count> <seed> <genre-count> <song-count>.
-	 */
+	/** Supports batch and continuous-stream publishing from Maven or a Java command. */
 	public static void main(String[] args) {
-		if (args.length != 6) {
-			System.err.println("Usage: MusicReviewGenerator <project-id> <topic-id> "
-					+ "<review-count> <seed> <genre-count> <song-count>");
-			System.exit(2);
-		}
-
 		try {
-			String projectId = args[0];
-			String topicId = args[1];
-			int reviewCount = Integer.parseInt(args[2]);
-			long seed = Long.parseLong(args[3]);
-			int genreCount = Integer.parseInt(args[4]);
-			int songCount = Integer.parseInt(args[5]);
-			publishReviewStream(projectId, topicId, reviewCount, seed, genreCount, songCount);
+			if (args.length == 0) {
+				printUsage();
+				System.exit(2);
+			}
+			switch (args[0]) {
+				case "batch" -> runBatch(args);
+				case "stream" -> runStream(args);
+				default -> {
+					printUsage();
+					System.exit(2);
+				}
+			}
 		} catch (IllegalArgumentException e) {
 			System.err.println("Invalid arguments: " + e.getMessage());
 			System.exit(2);
@@ -167,7 +156,42 @@ public final class MusicReviewGenerator {
 		}
 	}
 
-	public static void publishReviewStream(
+	private static void runBatch(String[] args) throws Exception {
+		if (args.length != 7) {
+			printUsage();
+			throw new IllegalArgumentException("Batch mode requires six values after 'batch'.");
+		}
+		String projectId = args[1];
+		String topicId = args[2];
+		int reviewCount = Integer.parseInt(args[3]);
+		long seed = Long.parseLong(args[4]);
+		int genreCount = Integer.parseInt(args[5]);
+		int songCount = Integer.parseInt(args[6]);
+		publishBatch(projectId, topicId, reviewCount, seed, genreCount, songCount);
+	}
+
+	private static void runStream(String[] args) throws Exception {
+		if (args.length != 6 && args.length != 7) {
+			printUsage();
+			throw new IllegalArgumentException("Stream mode requires four values and an optional interval.");
+		}
+		String projectId = args[1];
+		String topicId = args[2];
+		long seed = Long.parseLong(args[3]);
+		int genreCount = Integer.parseInt(args[4]);
+		int songCount = Integer.parseInt(args[5]);
+		long intervalMillis = args.length == 7 ? Long.parseLong(args[6]) : 1_000L;
+		publishContinuousStream(projectId, topicId, seed, genreCount, songCount, intervalMillis);
+	}
+
+	private static void printUsage() {
+		System.err.println("Batch:  MusicReviewGenerator batch <project-id> <topic-id> <review-count> "
+				+ "<seed> <genre-count> <song-count>");
+		System.err.println("Stream: MusicReviewGenerator stream <project-id> <topic-id> <seed> "
+				+ "<genre-count> <song-count> [interval-ms]");
+	}
+
+	public static void publishBatch(
 			String projectId, String topicId, int reviewCount, long seed, int genreCount, int songCount)
 			throws Exception {
 		if (reviewCount < genreCount) {
@@ -175,34 +199,86 @@ public final class MusicReviewGenerator {
 		}
 		Selection selection = createSelection(genreCount, songCount, seed);
 		TopicName topicName = TopicName.of(projectId, topicId);
-
-		Encoding encoding;
-		try (TopicAdminClient topicAdmin = TopicAdminClient.create()) {
-			Topic topic = topicAdmin.getTopic(topicName);
-			encoding = topic.getSchemaSettings().getEncoding();
-		}
-		if (encoding != Encoding.BINARY && encoding != Encoding.JSON) {
-			throw new IllegalStateException("Pub/Sub topic must have an Avro schema with BINARY or JSON encoding.");
-		}
-
+		Encoding encoding = getTopicEncoding(topicName);
 		Publisher publisher = Publisher.newBuilder(topicName).build();
 		Random random = new Random(seed);
 		long now = Instant.now().toEpochMilli();
 		try {
 			for (int i = 0; i < reviewCount; i++) {
-				GenericRecord review = createReview(i, seed, random, now, selection);
-				byte[] data = encodeReview(review, encoding);
-				PubsubMessage message = PubsubMessage.newBuilder()
-						.setData(ByteString.copyFrom(data))
-						.putAttributes("genre", review.get("genre").toString())
-						.putAttributes("song_id", review.get("song_id").toString())
-						.build();
-				ApiFuture<String> result = publisher.publish(message);
+				GenericRecord review = createReview(i, seed, random, now, selection, false);
+				ApiFuture<String> result = publishReview(publisher, review, encoding);
 				System.out.printf("Published review %d/%d (message ID %s)%n", i + 1, reviewCount, result.get());
 			}
 		} finally {
-			publisher.shutdown();
-			publisher.awaitTermination(1, java.util.concurrent.TimeUnit.MINUTES);
+			shutdownPublisher(publisher);
+		}
+	}
+
+	public static void publishContinuousStream(
+			String projectId, String topicId, long seed, int genreCount, int songCount, long intervalMillis)
+			throws Exception {
+		if (intervalMillis < 1) {
+			throw new IllegalArgumentException("Stream interval must be at least 1 millisecond.");
+		}
+		Selection selection = createSelection(genreCount, songCount, seed);
+		TopicName topicName = TopicName.of(projectId, topicId);
+		Encoding encoding = getTopicEncoding(topicName);
+		Publisher publisher = Publisher.newBuilder(topicName).build();
+		Random random = new Random(seed);
+		Thread shutdownHook = new Thread(() -> shutdownPublisher(publisher), "music-review-publisher-shutdown");
+		Runtime.getRuntime().addShutdownHook(shutdownHook);
+		long index = 0;
+		try {
+			System.out.printf("Streaming reviews every %d ms. Press Ctrl+C to stop.%n", intervalMillis);
+			while (!Thread.currentThread().isInterrupted()) {
+				GenericRecord review = createReview(index, seed, random, Instant.now().toEpochMilli(), selection, true);
+				String messageId = publishReview(publisher, review, encoding).get();
+				System.out.printf("Published review %d (user %s, message ID %s)%n",
+						index + 1, review.get("user_id"), messageId);
+				index++;
+				try {
+					Thread.sleep(intervalMillis);
+				} catch (InterruptedException e) {
+					Thread.currentThread().interrupt();
+				}
+			}
+		} finally {
+			try {
+				Runtime.getRuntime().removeShutdownHook(shutdownHook);
+			} catch (IllegalStateException ignored) {
+				// The JVM is already shutting down; the hook will flush the publisher.
+			}
+			shutdownPublisher(publisher);
+		}
+	}
+
+	private static Encoding getTopicEncoding(TopicName topicName) throws IOException {
+		try (TopicAdminClient topicAdmin = TopicAdminClient.create()) {
+			Topic topic = topicAdmin.getTopic(topicName);
+			Encoding encoding = topic.getSchemaSettings().getEncoding();
+			if (encoding != Encoding.BINARY && encoding != Encoding.JSON) {
+				throw new IllegalStateException("Pub/Sub topic must have an Avro schema with BINARY or JSON encoding.");
+			}
+			return encoding;
+		}
+	}
+
+	private static ApiFuture<String> publishReview(Publisher publisher, GenericRecord review, Encoding encoding)
+			throws IOException {
+		PubsubMessage message = PubsubMessage.newBuilder()
+				.setData(ByteString.copyFrom(encodeReview(review, encoding)))
+				.putAttributes("genre", review.get("genre").toString())
+				.putAttributes("song_id", review.get("song_id").toString())
+				.build();
+		return publisher.publish(message);
+	}
+
+	private static void shutdownPublisher(Publisher publisher) {
+		publisher.shutdown();
+		try {
+			publisher.awaitTermination(1, TimeUnit.MINUTES);
+		} catch (InterruptedException e) {
+			Thread.currentThread().interrupt();
 		}
 	}
 
@@ -217,8 +293,9 @@ public final class MusicReviewGenerator {
 		return output.toByteArray();
 	}
 
-	private static GenericRecord createReview(int index, long seed, Random random, long now, Selection selection) {
-		int genreIndex = selection.genreIndexes().get(index % selection.genreIndexes().size());
+	private static GenericRecord createReview(
+			long index, long seed, Random random, long now, Selection selection, boolean randomUsername) {
+		int genreIndex = selection.genreIndexes().get((int) (index % selection.genreIndexes().size()));
 		List<String> songs = selection.songsByGenre().get(genreIndex);
 		String song = songs.get(random.nextInt(songs.size()));
 		Location location = LOCATIONS[random.nextInt(LOCATIONS.length)];
@@ -226,7 +303,7 @@ public final class MusicReviewGenerator {
 		GenericRecord review = new GenericData.Record(REVIEW_SCHEMA);
 		review.put("song_name", song);
 		review.put("song_id", stableId(seed, song, 0));
-		review.put("user_id", stableId(seed, "user", index));
+		review.put("user_id", randomUsername ? randomUsername(random) : stableId(seed, "user", index));
 		review.put("review_rating", rating);
 		review.put("review", rating <= 2
 				? "Not quite what I expected, but there are a few good moments."
@@ -236,6 +313,12 @@ public final class MusicReviewGenerator {
 		review.put("review_region", enumSymbol("review_region", location.region()));
 		review.put("genre", enumSymbol("genre", GENRES[genreIndex]));
 		return review;
+	}
+
+	private static String randomUsername(Random random) {
+		String base = USERNAME_ADJECTIVES[random.nextInt(USERNAME_ADJECTIVES.length)] + "_"
+				+ USERNAME_NOUNS[random.nextInt(USERNAME_NOUNS.length)];
+		return base + "_" + UUID.randomUUID().toString().substring(0, 8);
 	}
 
 	private static Selection createSelection(int genreCount, int songCount, long seed) {
@@ -312,7 +395,7 @@ public final class MusicReviewGenerator {
 		return new GenericData.EnumSymbol(enumSchema, value);
 	}
 
-	private static String stableId(long seed, String kind, int index) {
+	private static String stableId(long seed, String kind, long index) {
 		String value = seed + ":" + kind + ":" + index;
 		return UUID.nameUUIDFromBytes(value.getBytes(StandardCharsets.UTF_8)).toString();
 	}
