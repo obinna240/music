@@ -1,0 +1,42 @@
+{
+  "type": "record",
+  "name": "MusicReview",
+  "namespace": "com.osztech.music",
+  "fields": [
+    { "name": "song_name", "type": "string" },
+    { "name": "song_id", "type": "string" },
+    { "name": "user_id", "type": "string" },
+    { "name": "review_rating", "type": "int" },
+    { "name": "review", "type": ["null", "string"], "default": null },
+    {
+      "name": "review_timestamp",
+      "type": ["null", { "type": "long", "logicalType": "timestamp-millis" }],
+      "default": null
+    },
+    { "name": "review_country", "type": ["null", "string"], "default": null },
+    {
+      "name": "review_region",
+      "type": [
+        "null",
+        {
+          "type": "enum",
+          "name": "ReviewRegion",
+          "symbols": ["EU", "AFRICA", "NAMERICA", "SAMERICA", "ASIA", "AUSTRALIA"]
+        }
+      ],
+      "default": null
+    },
+    {
+      "name": "genre",
+      "type": [
+        "null",
+        {
+          "type": "enum",
+          "name": "genre",
+          "symbols": ["RnB", "Rock", "Blues", "Jazz", "Gospel", "Soul", "Afrobeats", "Pop"]
+        }
+      ],
+      "default": null
+    }
+  ]
+}
