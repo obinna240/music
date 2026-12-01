@@ -1,0 +1,12 @@
+.git
+.idea
+.vscode
+target
+build
+*.iml
+*.ipr
+*.iws
+.DS_Store
+.env
+.env.*
+!.env.example
