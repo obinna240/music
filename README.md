@@ -28,3 +28,11 @@ stream <project-id> <topic-id> <seed> <genre-count> <song-count> [interval-ms]
 ```commandline
 mvn exec:java -Dexec.mainClass=com.osztech.music.MusicReviewGenerator -Dexec.args="stream <project-id> <topic-id> 42 8 300 1000"
 ```
+## To dockerize
+
+```commandline
+docker build -t music-review-generator:local .
+docker run --rm music-review-generator:local batch <project-id> <topic-id> 100 42 8 300
+docker run --rm music-review-generator:local stream <project-id> <topic-id> 42 8 300 1000
+```
+
